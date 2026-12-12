@@ -990,10 +990,14 @@ app.post("/stop", (req, res) => {
 
   botRunning = false;
 
+  clearBotTimeouts();
+  clearStableTimer();
+  isReconnecting = false;
   if (bot) {
-    bot.end();
+    destroyBot(bot);
     bot = null;
   }
+  botState.connected = false;
 
   clearAllIntervals();
   addLog("[Control] Bot stopped");
@@ -1135,6 +1139,21 @@ let activeIntervals = [];
 let reconnectTimeoutId = null;
 let connectionTimeoutId = null;
 let isReconnecting = false;
+let stableTimerId = null;
+let connectedAt = 0;
+
+// Safely tear down a bot. We keep a no-op 'error' listener on it, otherwise a late
+// socket error on the OLD bot becomes an uncaughtException and used to kick the NEW bot.
+function destroyBot(b) {
+  if (!b) return;
+  try {
+    b.removeAllListeners();
+    b.on("error", () => {});
+    b.end();
+  } catch (e) {
+    /* ignore */
+  }
+}
 
 function clearBotTimeouts() {
   if (reconnectTimeoutId) {
@@ -1144,6 +1163,13 @@ function clearBotTimeouts() {
   if (connectionTimeoutId) {
     clearTimeout(connectionTimeoutId);
     connectionTimeoutId = null;
+  }
+}
+
+function clearStableTimer() {
+  if (stableTimerId) {
+    clearTimeout(stableTimerId);
+    stableTimerId = null;
   }
 }
 
@@ -1193,12 +1219,7 @@ function createBot() {
   // Cleanup previous bot properly to avoid ghost bots
   if (bot) {
     clearAllIntervals();
-    try {
-      bot.removeAllListeners();
-      bot.end();
-    } catch (e) {
-      addLog("[Cleanup] Error ending previous bot:", e.message);
-    }
+    destroyBot(bot);
     bot = null;
   }
 
@@ -1220,7 +1241,7 @@ function createBot() {
       port: config.server.port,
       version: botVersion,
       hideErrors: false,
-      checkTimeoutInterval: 600000,
+      checkTimeoutInterval: 60000, // detect dead connections in 1 min (was 10 min)
     });
 
     bot.loadPlugin(pathfinder);
@@ -1230,12 +1251,7 @@ function createBot() {
     connectionTimeoutId = setTimeout(() => {
       if (!botState.connected) {
         addLog("[Bot] Connection timeout - no spawn received");
-        try {
-          bot.removeAllListeners();
-          bot.end();
-        } catch (e) {
-          /* ignore */
-        }
+        destroyBot(bot);
         bot = null;
         scheduleReconnect();
       }
@@ -1251,8 +1267,16 @@ function createBot() {
       clearBotTimeouts();
       botState.connected = true;
       botState.lastActivity = Date.now();
-      botState.reconnectAttempts = 0;
       isReconnecting = false;
+      connectedAt = Date.now();
+
+      // Only reset the reconnect backoff once the bot has stayed 60s. If the server kicks it
+      // right after joining, the delay keeps growing instead of rejoining every 2 seconds.
+      clearStableTimer();
+      stableTimerId = setTimeout(() => {
+        botState.reconnectAttempts = 0;
+        stableTimerId = null;
+      }, 60000);
 
       addLog(
         `[Bot] [+] Successfully spawned on server! (Version: ${bot.version})`,
@@ -1304,6 +1328,7 @@ function createBot() {
         typeof reason === "object" ? JSON.stringify(reason) : reason;
       addLog(`[Bot] Kicked: ${kickReason}`);
       botState.connected = false;
+      clearStableTimer();
       botState.errors.push({
         type: "kicked",
         reason: kickReason,
@@ -1335,7 +1360,10 @@ function createBot() {
 
     // FIX: 'end' is the single reconnect trigger
     bot.on("end", (reason) => {
-      addLog(`[Bot] Disconnected: ${reason || "Unknown reason"}`);
+      const sessionSec = connectedAt ? Math.round((Date.now() - connectedAt) / 1000) : 0;
+      addLog(`[Bot] Disconnected after ${sessionSec}s: ${reason || "Unknown reason"}`);
+      connectedAt = 0;
+      clearStableTimer();
       botState.connected = false;
       clearAllIntervals();
       spawnHandled = false; // reset for next connection
@@ -1368,6 +1396,7 @@ function createBot() {
 }
 
 function scheduleReconnect() {
+  if (!botRunning) return;
   clearBotTimeouts();
 
   // FIX: don't stack reconnect if already waiting
@@ -1739,6 +1768,16 @@ function avoidMobs(bot) {
 // FIX: attack cooldown for 1.9+ (600ms minimum between attacks)
 // FIX: lock onto a target for multiple ticks instead of randomly switching every tick
 // FIX: autoEat - use i.foodPoints directly (mineflayer item property) instead of broken mcData lookup
+// Only fight real hostile mobs (never villagers, pets, golems, animals)
+function isHostileMob(e, mcData) {
+  try {
+    const info = mcData.entitiesByName[e.name];
+    return !!info && info.category === "Hostile mobs";
+  } catch (_) {
+    return false;
+  }
+}
+
 function combatModule(bot, mcData) {
   let lastAttackTime = 0;
   let lockedTarget = null;
@@ -1775,6 +1814,7 @@ function combatModule(bot, mcData) {
       const mobs = Object.values(bot.entities).filter(
         (e) =>
           e.type === "mob" &&
+          isHostileMob(e, mcData) &&
           e.position &&
           bot.entity.position.distanceTo(e.position) < 4,
       );
@@ -1869,7 +1909,7 @@ function chatModule(bot) {
 
       if (config.chat && config.chat.respond) {
         const lowerMsg = message.toLowerCase();
-        if (lowerMsg.includes("hello") || lowerMsg.includes("hi")) {
+        if (/\b(hello|hi)\b/.test(lowerMsg)) {
           bot.chat(`Hello, ${username}!`);
         }
         if (message.startsWith("!tp ")) {
@@ -1979,7 +2019,7 @@ function sendDiscordWebhook(content, color = 0x0099ff) {
 // FIX: guard against uncaughtException stacking reconnects when isReconnecting is already true
 // ============================================================
 process.on("uncaughtException", (err) => {
-  const msg = err.message || "Unknown";
+  const msg = (err && err.message) || "Unknown";
   addLog(`[FATAL] Uncaught Exception: ${msg}`);
   botState.errors.push({ type: "uncaught", message: msg, time: Date.now() });
 
@@ -1988,42 +2028,18 @@ process.on("uncaughtException", (err) => {
     botState.errors = botState.errors.slice(-50);
   }
 
-  const isNetworkError =
-    msg.includes("PartialReadError") ||
-    msg.includes("ECONNRESET") ||
-    msg.includes("EPIPE") ||
-    msg.includes("ETIMEDOUT") ||
-    msg.includes("timed out") ||
-    msg.includes("write after end") ||
-    msg.includes("This socket has been ended");
-
-  if (isNetworkError) {
-    addLog("[FATAL] Known network/protocol error - recovering gracefully...");
+  // FIX: a stray error used to wipe the intervals and force a reconnect even while the bot was
+  // happily connected. That was the main cause of random 1s / 3min / 10min sessions.
+  // Now: if the bot is still connected (or a reconnect is already queued), just log and carry on.
+  if (botState.connected || isReconnecting || !botRunning) {
+    addLog("[FATAL] Bot is still fine / reconnect already queued - ignoring error.");
+    return;
   }
 
-  // ALWAYS recover — bot must never stay disconnected
-  clearAllIntervals();
-  botState.connected = false;
-
-  // FIX: reset isReconnecting if it was stuck, then schedule reconnect
-  if (isReconnecting) {
-    addLog(
-      "[FATAL] isReconnecting was stuck - resetting before crash recovery",
-    );
-    isReconnecting = false;
-    // BUG FIX: was referencing non-existent 'reconnectTimeout' — correct name is 'reconnectTimeoutId'
-    if (reconnectTimeoutId) {
-      clearTimeout(reconnectTimeoutId);
-      reconnectTimeoutId = null;
-    }
-  }
-
-  setTimeout(
-    () => {
-      scheduleReconnect();
-    },
-    isNetworkError ? 5000 : 10000,
-  );
+  // Bot is really down and nothing is scheduled -> recover.
+  setTimeout(() => {
+    if (!botState.connected && !isReconnecting && botRunning) scheduleReconnect();
+  }, 5000);
 });
 
 process.on("unhandledRejection", (reason) => {
@@ -2034,22 +2050,10 @@ process.on("unhandledRejection", (reason) => {
     botState.errors = botState.errors.slice(-50);
   }
 
-  const isNetworkError =
-    msg.includes("ETIMEDOUT") ||
-    msg.includes("ECONNRESET") ||
-    msg.includes("EPIPE") ||
-    msg.includes("ENOTFOUND") ||
-    msg.includes("timed out") ||
-    msg.includes("PartialReadError");
-
-  if (isNetworkError && !isReconnecting) {
-    addLog("[FATAL] Network rejection — triggering reconnect...");
-    clearAllIntervals();
-    botState.connected = false;
-    if (bot) {
-      try { bot.end(); } catch (_) {}
-      bot = null;
-    }
+  // FIX: previously a timed-out promise (e.g. eating) could end a healthy bot. Only log now,
+  // and only recover if the bot is really disconnected with no reconnect pending.
+  if (!botState.connected && !isReconnecting && botRunning) {
+    addLog("[FATAL] Bot is down and no reconnect queued - scheduling one.");
     scheduleReconnect();
   }
 });
